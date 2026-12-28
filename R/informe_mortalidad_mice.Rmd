@@ -1,0 +1,473 @@
+---
+title: "Imputación múltiple y regresión logística: mortalidad intrahospitalaria después de cirugía cardíaca"
+subtitle: "Análisis estadístico con datos faltantes"
+author: "Lina Sogamoso"
+date: "`r format(Sys.Date(), '%d de %B de %Y')`"
+output:
+  word_document:
+    toc: true
+    fig_caption: true
+  pdf_document:
+    toc: true
+    number_sections: true
+    fig_caption: true
+geometry: margin=2.3cm
+fontsize: 11pt
+header-includes:
+  - \usepackage[spanish, es-noshorthands]{babel}
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      comment = "", fig.align = "center",
+                      fig.width = 7, fig.height = 4.5, out.width = "90%")
+options(width = 85)
+```
+
+# Contexto y objetivo
+
+Se analizan `1486` registros de cirugía cardíaca del Hospital Universitario Mayor-Méderi (Bogotá, 2.600 m s. n. m.), publicados como *MederiScore Public Dataset v2* (<https://doi.org/10.5281/zenodo.19220755>) y usados en el artículo de validación externa de EuroSCORE II, EuroSCORE aditivo y STS PROM (<https://doi.org/10.3389/fcvm.2026.1840998>).
+
+El objetivo es estimar e interpretar la asociación entre diez características demográficas, clínicas y quirúrgicas y la **mortalidad intrahospitalaria**, mediante una regresión logística binaria
+
+$$\log\left(\frac{p_i}{1-p_i}\right)=\beta_0+\mathbf{x}_i^\top\boldsymbol{\beta},\qquad p_i=P(\text{muerte}_i=1\mid \mathbf{x}_i),$$
+
+y estudiar cómo el tratamiento de los faltantes mediante imputación múltiple (MICE) afecta las estimaciones, su incertidumbre y la evaluación del modelo.
+
+# Datos y codificación de las variables
+
+```{r datos}
+library(dplyr)
+library(mice)
+library(misty)
+library(DataExplorer)
+
+datos = read.csv("MederiScore_Dataset_v2.csv")
+dim(datos)
+
+datos = datos %>%
+  transmute(
+    muerte = factor(inhospital_death, levels = c(0, 1), labels = c("No", "Sí")),
+    edad = age_years,
+    sexo = factor(female, levels = c(0, 1), labels = c("Hombre", "Mujer")),
+    creatinina = creatinine_mgdl,
+    fevi = lvef_pct,
+    paps = papse_mmhg,
+    choque = factor(cardiogenic_shock, levels = c(0, 1), labels = c("No", "Sí")),
+    diab_insulina = factor(diabetes_insulin, levels = c(0, 1), labels = c("No", "Sí")),
+    epoc = factor(copd_es2, levels = c(0, 1), labels = c("No", "Sí")),
+    urgencia = factor(urgency_noelec, levels = c(0, 1),
+                      labels = c("Electiva", "No electiva")),
+    cirugia = factor(procedure_main, levels = 1:4,
+                     labels = c("Revascularización", "Valvular", "Aorta", "Otra")),
+    # Variables auxiliares (completas): solo ayudan a imputar
+    fa_flutter = factor(af_flutter_preop, levels = c(0, 1), labels = c("No", "Sí")),
+    falla_cardiaca = factor(heart_failure, levels = c(0, 1), labels = c("No", "Sí")),
+    dialisis = factor(dialysis_es2, levels = c(0, 1), labels = c("No", "Sí"))
+  )
+
+summary(datos)
+table(datos$muerte)
+```
+
+**Decisiones de codificación.** Las variables binarias se declaran como factores con la categoría de referencia "No" (o "Hombre", "Electiva"), de modo que cada coeficiente se lee como el cambio en el log-odds frente a esa referencia. El tipo de cirugía se usa con la revascularización coronaria como referencia por ser el procedimiento más frecuente (`r sum(datos$cirugia == "Revascularización")` pacientes). Edad, creatinina, FEVI y PAPS se mantienen continuas para no perder información.
+
+Además de las diez covariables, se conservan tres **variables auxiliares** completas (fibrilación/flúter auricular preoperatorio, falla cardíaca y diálisis). No entran al modelo de análisis, pero están relacionadas con la función renal y cardíaca y, por tanto, con las variables incompletas; incluirlas en el modelo de imputación hace más plausible el supuesto MAR y mejora la calidad de las imputaciones.
+
+La mortalidad observada es de `r sum(datos$muerte == "Sí")` muertes (`r round(100*mean(datos$muerte == "Sí"), 1)` %).
+
+# Exploración y datos faltantes (6.1)
+
+## Cuantificación de los faltantes
+
+```{r faltantes}
+na.descript(datos)
+profile_missing(datos)
+```
+
+```{r plot-missing, fig.cap = "Porcentaje de faltantes por variable."}
+plot_missing(datos, missing_only = FALSE, plotly = FALSE,
+             group = list(Bajo = 0.06, Aceptable = 0.15, Crítico = 0.3, Remover = 1),
+             group_color = list(Bajo = "#1B9E77", Aceptable = "#E6AB02",
+                                Crítico = "#D95F02", Remover = "#E41A1C"))
+```
+
+```{r resumen-faltantes, echo = FALSE}
+pf = round(100 * colMeans(is.na(datos)), 2)
+ncc = sum(complete.cases(datos))
+```
+
+Solo tres variables tienen faltantes, todas continuas: creatinina (`r sum(is.na(datos$creatinina))` faltantes, `r pf["creatinina"]` %), FEVI (`r sum(is.na(datos$fevi))`, `r pf["fevi"]` %) y PAPS (`r sum(is.na(datos$paps))`, `r pf["paps"]` %). La respuesta y las demás covariables están completas. Según la clasificación de la gráfica, creatinina y FEVI tienen un nivel de ausencia bajo, mientras que la PAPS supera ampliamente el umbral "crítico".
+
+No se elimina la PAPS pese a su alto porcentaje de faltantes: es una covariable de interés clínico (hipertensión pulmonar forma parte de EuroSCORE II) y la imputación múltiple, bajo MAR, permite usar la información parcial que contiene sin descartar pacientes.
+
+## Patrones de ausencia
+
+```{r patrones, fig.cap = "Patrones de datos faltantes.", fig.height = 5}
+na.pattern(datos)
+md.pattern(datos, rotate.names = TRUE)
+```
+
+```{r casos-completos}
+sum(complete.cases(datos))
+round(100 * mean(!complete.cases(datos)), 1)   # % de casos incompletos
+```
+
+Solo `r ncc` pacientes (`r round(100*ncc/nrow(datos), 1)` %) tienen todas las variables observadas; el `r round(100*mean(!complete.cases(datos)), 1)` % de los registros es incompleto. El patrón dominante es "solo falta la PAPS". Un análisis de casos completos descartaría más de la mitad de la muestra y de las muertes, con la consiguiente pérdida de potencia, y además podría sesgar las estimaciones si la ausencia no es MCAR.
+
+## Mecanismo de ausencia de la PAPS
+
+```{r mecanismo}
+round(100 * prop.table(table(datos$cirugia, faltante = is.na(datos$paps)), 1), 1)
+round(100 * prop.table(table(datos$muerte,  faltante = is.na(datos$paps)), 1), 1)
+
+aus.paps = glm(is.na(paps) ~ muerte + edad + sexo + choque + diab_insulina +
+                 epoc + urgencia + cirugia + fa_flutter + falla_cardiaca + dialisis,
+               family = binomial(link = "logit"), data = datos)
+summary(aus.paps)
+```
+
+La proporción de PAPS faltante varía con el tipo de cirugía (es mayor en revascularización y menor en cirugía valvular, de aorta y otras, posiblemente porque en estas la estimación ecocardiográfica de la presión pulmonar es más frecuente) y es menor entre los fallecidos. Por tanto, **el mecanismo no es MCAR**: la ausencia depende de variables observadas. Se asume **MAR**, que es el supuesto bajo el cual MICE produce inferencias válidas; para hacerlo plausible, el modelo de imputación incluye la respuesta, el tipo de cirugía y las variables auxiliares.
+
+## Modelo de referencia con casos completos
+
+```{r casos-completos-modelo}
+# Base de casos completos (step necesita que el número de filas no cambie)
+datos.cc = na.omit(datos)
+nrow(datos.cc)
+
+model.cc = glm(
+  muerte ~ edad + sexo + creatinina + fevi + paps + choque +
+           diab_insulina + epoc + urgencia + cirugia,
+  family = binomial(link = "logit"), data = datos.cc)
+summary(model.cc)
+nobs(model.cc)
+
+m.selec.cc = step(model.cc, direction = "backward", trace = 0)
+summary(m.selec.cc)
+OR.cc = exp(m.selec.cc$coefficients)[-1] ; OR.cc
+```
+
+Este modelo usa solo `r nobs(model.cc)` pacientes y `r sum(model.cc$y)` muertes; se presenta como referencia para comparar con los resultados de la imputación múltiple.
+
+# Imputación múltiple (6.2)
+
+## Diseño del procedimiento MICE
+
+- **Métodos.** Las tres variables incompletas son continuas, por lo que se imputan con *predictive mean matching* (`pmm`). PMM toma valores observados de donantes con predicción cercana, así que respeta el rango y la asimetría de las variables (la creatinina es muy asimétrica por los pacientes en diálisis) y no genera valores imposibles (FEVI fuera de 0–100 %, creatinina negativa). Las variables completas no se imputan (método `""`). Se fija `defaultMethod = c("pmm", "logreg", "polyreg", "polr")` como en clase.
+- **Predictores.** Se usa la matriz de predictores por defecto: cada variable incompleta se imputa con todas las demás, **incluida la respuesta `muerte`** (omitirla atenuaría las asociaciones hacia cero) y las variables auxiliares.
+- **Número de imputaciones.** Como el `r round(100*mean(!complete.cases(datos)), 1)` % de los casos es incompleto, se toma $m = 70$, siguiendo la regla práctica $m \geq$ % de casos incompletos (White, Royston y Wood, 2011). Un $m$ grande reduce el error Monte Carlo de las estimaciones combinadas y de los valores p de los contrastes $D_1$, lo que es importante porque la PAPS tiene una fracción de información faltante alta.
+- **Iteraciones.** Se usan `maxit = 20` iteraciones, verificando la convergencia con las trazas de medias y desviaciones estándar.
+- **Semilla** `seed = 123` para reproducibilidad.
+
+```{r imputacion, cache = TRUE}
+proc.imp = mice(
+  datos,
+  m = 70,
+  maxit = 20,
+  defaultMethod = c("pmm", "logreg", "polyreg", "polr"),
+  printFlag = FALSE,
+  seed = 123)
+
+proc.imp$method
+proc.imp$loggedEvents   # NULL = sin problemas de colinealidad
+```
+
+## Evaluación gráfica de las imputaciones
+
+```{r convergencia, fig.cap = "Trazas de la media y la desviación estándar de las imputaciones (70 cadenas).", fig.height = 6}
+plot(proc.imp)
+```
+
+Las cadenas se mezclan entre sí y no muestran tendencias después de las primeras iteraciones, lo que indica que `maxit = 20` es suficiente para la convergencia.
+
+```{r densidades, fig.cap = "Densidad de los valores observados (azul) y de los imputados (rojo)."}
+densityplot(proc.imp, ~ creatinina + fevi + paps)
+```
+
+```{r stripplot, fig.cap = "Valores observados (azul) e imputados (rojo) en cada base imputada.", fig.height = 6}
+stripplot(proc.imp, creatinina + fevi + paps ~ .imp, pch = 20, cex = 0.4)
+```
+
+```{r paps-cirugia, fig.cap = "Densidad de la PAPS observada e imputada según el tipo de cirugía."}
+densityplot(proc.imp, ~ paps | cirugia)
+```
+
+```{r dispersion, fig.cap = "PAPS frente a FEVI en las cinco primeras bases imputadas."}
+xyplot(proc.imp, paps ~ fevi | .imp, subset = .imp <= 5, pch = 20, cex = 0.5)
+```
+
+```{r obs-vs-imp}
+for (v in c("creatinina", "fevi", "paps")) {
+  obs  = datos[[v]][!is.na(datos[[v]])]
+  impv = unlist(proc.imp$imp[[v]])
+  cat("\n", v, "\n")
+  print(rbind(observados = summary(obs), imputados = summary(impv)))
+}
+```
+
+Los valores imputados caen dentro del rango de los observados y tienen formas de distribución plausibles. Las diferencias entre las densidades de observados e imputados (sobre todo en la PAPS) no indican un problema: bajo MAR es esperable, porque los pacientes con PAPS faltante tienen otro perfil (más revascularizaciones, menos muertes), y el modelo de imputación reproduce esa estructura, como se ve por tipo de cirugía.
+
+# Selección, estimación e inferencia (6.3)
+
+## Modelo con las diez covariables candidatas
+
+```{r modelo-completo}
+mod.imp = with(proc.imp,
+  glm(muerte ~ edad + sexo + creatinina + fevi + paps + choque +
+               diab_insulina + epoc + urgencia + cirugia,
+      family = binomial(link = "logit")))
+
+mod.comb = pool(mod.imp)
+summary(mod.comb, conf.int = TRUE)
+```
+
+## Criterio de selección compatible con la imputación múltiple
+
+Aplicar `step()` por separado en cada base imputada puede producir **modelos distintos** en cada base, y en ese caso `pool()` no es válido porque las reglas de Rubin exigen el mismo parámetro en todas las bases.
+
+```{r step-bases, cache = TRUE, dependson = "imputacion"}
+m.selec.imp = with(proc.imp,
+  step(glm(muerte ~ edad + sexo + creatinina + fevi + paps + choque +
+                    diab_insulina + epoc + urgencia + cirugia,
+       family = binomial(link = "logit")),
+       direction = "backward", trace = 0))
+
+# ¿step eligió lo mismo en todas las bases?
+modelos.step = table(sapply(m.selec.imp$analyses,
+                            function(x) deparse(formula(x), width.cutoff = 500)))
+length(modelos.step)   # número de modelos distintos
+sort(modelos.step, decreasing = TRUE)
+
+# Frecuencia (%) con que step retiene cada variable
+covariables = c("edad", "sexo", "creatinina", "fevi", "paps", "choque",
+                "diab_insulina", "epoc", "urgencia", "cirugia")
+frecuencia = sapply(covariables, function(v)
+  mean(sapply(m.selec.imp$analyses,
+              function(x) v %in% attr(terms(x), "term.labels"))))
+sort(round(100 * frecuencia, 1), decreasing = TRUE)
+```
+
+`step()` produjo `r length(modelos.step)` modelo(s) distinto(s) en las 70 bases, de modo que no puede usarse directamente para combinar. Por eso el criterio principal es una **eliminación hacia atrás basada en el contraste de Wald multivariado $D_1$** (Li, Raghunathan y Rubin, 1991), que combina la información de las 70 bases y decide **una sola especificación** para todas. En cada paso se contrasta, para cada variable, el modelo actual frente al modelo sin esa variable; se elimina la de mayor valor p y el proceso se detiene cuando todas tienen $p \leq 0{,}05$. $D_1$ contrasta conjuntamente todos los coeficientes de una variable, por lo que el tipo de cirugía (tres coeficientes) se mantiene o se elimina como un todo. La frecuencia de selección con `step()` se usa como comprobación (Wood, White y Royston, 2008).
+
+```{r d1, cache = TRUE, dependson = "imputacion"}
+bases = complete(proc.imp, "all") # lista de bases imputadas
+variables = covariables
+
+ajustar = function(v){
+  f = reformulate(v, response = "muerte")
+  as.mira(lapply(bases, function(d)
+    glm(f, family = binomial(link = "logit"), data = d)))
+}
+
+modelo = ajustar(variables)
+
+historial = data.frame()
+repeat {
+  candidatos = lapply(variables, function(v) ajustar(setdiff(variables, v)))
+  p_valores = sapply(candidatos, function(m) D1(modelo, m)$result[1, "P(>F)"])
+  if (max(p_valores) <= 0.05) break
+  i = which.max(p_valores)
+  historial = rbind(historial,
+                    data.frame(variable = variables[i], p_valor = p_valores[i]))
+  variables = variables[-i]
+  modelo = candidatos[[i]]
+  if (length(variables) == 1) break
+}
+
+historial   # variables eliminadas y su valor p
+variables   # variables seleccionadas
+
+# Contraste conjunto de las variables eliminadas
+D1(ajustar(covariables), modelo)
+```
+
+Se eliminaron, en este orden: `r paste(historial$variable, collapse = ", ")`. El modelo seleccionado contiene: **`r paste(variables, collapse = ", ")`**. El contraste conjunto $D_1$ entre el modelo completo y el seleccionado confirma si las variables descartadas pueden omitirse simultáneamente.
+
+## Modelo final combinado con las reglas de Rubin
+
+```{r modelo-final}
+modelo_final = modelo
+combinado_final = pool(modelo_final)
+summary(combinado_final, conf.int = TRUE)
+summary(combinado_final, conf.int = TRUE, exponentiate = TRUE)
+```
+
+```{r tabla-final, echo = FALSE}
+coefs = summary(combinado_final, conf.int = TRUE)
+ors   = summary(combinado_final, conf.int = TRUE, exponentiate = TRUE)
+tabla = data.frame(Término = as.character(coefs$term),
+                   beta = round(coefs$estimate, 4),
+                   EE = round(coefs$std.error, 4),
+                   OR = round(ors$estimate, 3),
+                   `IC 2.5%` = round(ors$`2.5 %`, 3),
+                   `IC 97.5%` = round(ors$`97.5 %`, 3),
+                   `valor p` = signif(coefs$p.value, 3),
+                   check.names = FALSE)
+knitr::kable(tabla, caption = "Modelo final: coeficientes y odds ratio combinados (m = 70).")
+```
+
+## Reglas de Rubin y medidas de severidad
+
+Siguiendo las fórmulas de clase, para cada coeficiente $\theta$ se calcula la estimación combinada $\bar\theta=\frac1m\sum_k\hat\theta^{(k)}$, la varianza dentro de imputaciones $\bar\Sigma$, la varianza entre imputaciones $B$ y la varianza total $\hat V(\bar\theta)=\bar\Sigma+(1+1/m)B$. Con ellas se obtienen la proporción de varianza debida a los faltantes ($\lambda$), el incremento relativo de la varianza ($r$) y la fracción de información faltante ($\gamma$).
+
+```{r rubin}
+m = length(modelo_final$analyses) ; m
+
+the = t(sapply(modelo_final$analyses, coef))
+v   = t(sapply(modelo_final$analyses, function(x) diag(vcov(x))))
+
+the.c = colMeans(the)              # estimación combinada
+v.m   = colMeans(v)                # varianza debida al modelo
+B     = apply(the, 2, var)         # varianza debida a los faltantes
+var.c = v.m + (1 + 1/m)*B          # varianza combinada
+
+lam = (1 + 1/m)*B/var.c
+r   = (1 + 1/m)*B/v.m
+gl  = (m - 1)*(1 + 1/r)^2
+gam = 1/(1 + r)*(r + 2/(gl + 3))
+
+severidad = data.frame(estimacion = round(the.c, 4),
+                       var_dentro = signif(v.m, 3),
+                       var_entre  = signif(B, 3),
+                       var_total  = signif(var.c, 3),
+                       lambda_pct = round(100*lam, 2),
+                       r_pct      = round(100*r, 2),
+                       gamma_pct  = round(100*gam, 2))
+knitr::kable(severidad, caption = "Reglas de Rubin y medidas de severidad por coeficiente.")
+
+# Comparación con pool(): riv = r, lambda = lambda, fmi = gamma
+combinado_final$pooled[, c("term", "riv", "lambda", "fmi")]
+```
+
+```{r severidad-multi}
+S = Reduce("+", lapply(modelo_final$analyses, vcov))/m
+Bm = cov(the)
+V = S + (1 + 1/m)*Bm
+q = ncol(the)
+lam.m = (1 + 1/m)*1/q*sum(diag(Bm %*% solve(V)))
+r.m   = (1 + 1/m)*1/q*sum(diag(Bm %*% solve(S)))
+gl.m  = (m - 1)*(1 + 1/r.m)^2
+gam.m = 1/(1 + r.m)*(r.m + 2/(gl.m + 3))
+round(100*c(lambda = lam.m, r = r.m, gamma = gam.m), 2)
+```
+
+```{r sev-texto, echo = FALSE}
+top = names(sort(gam, decreasing = TRUE))[1]
+```
+
+La severidad del problema de faltantes es heterogénea entre coeficientes. El mayor valor de $\gamma$ corresponde a `r top` (`r round(100*max(gam), 1)` %): para ese parámetro, esa fracción de la información se perdió por los datos faltantes. Los coeficientes de variables completas que no están correlacionadas con las incompletas tienen $\gamma$ cercano a cero. Globalmente (medidas multivariadas, $q =$ `r q`), $\lambda =$ `r round(100*lam.m, 2)` %, $r =$ `r round(100*r.m, 2)` % y $\gamma =$ `r round(100*gam.m, 2)` %. Si la PAPS permanece en el modelo, se espera que concentre la mayor fracción de información faltante, coherente con su `r pf["paps"]` % de ausencia.
+
+## Explicación del modelo definitivo
+
+```{r interpretacion, echo = FALSE, results = "asis"}
+etiq = c(sexoMujer = "ser mujer (frente a hombre)",
+         `choqueSí` = "presentar choque cardiogénico preoperatorio",
+         `urgenciaNo electiva` = "una cirugía no electiva (frente a electiva)",
+         cirugiaValvular = "una cirugía valvular (frente a revascularización)",
+         cirugiaAorta = "una cirugía de aorta torácica (frente a revascularización)",
+         cirugiaOtra = "una cirugía otra o combinada (frente a revascularización)",
+         `diab_insulinaSí` = "tener diabetes tratada con insulina",
+         `epocSí` = "tener EPOC")
+unid = c(edad = 10, creatinina = 1, fevi = 10, paps = 10)
+txt  = c(edad = "cada 10 años adicionales de edad",
+         creatinina = "cada aumento de 1 mg/dL en la creatinina",
+         fevi = "cada aumento de 10 puntos porcentuales en la FEVI",
+         paps = "cada aumento de 10 mmHg en la PAPS")
+f = function(x) formatC(x, format = "f", digits = 2, decimal.mark = ",")
+for (k in seq_len(nrow(coefs))[-1]) {
+  t = as.character(coefs$term[k])
+  b = coefs$estimate[k]; li = coefs$`2.5 %`[k]; ls = coefs$`97.5 %`[k]
+  p = coefs$p.value[k]
+  if (t %in% names(unid)) {
+    c0 = unid[t]
+    cat(sprintf("- **%s**: %s se asocia con un odds de muerte multiplicado por %s (IC 95 %%: %s a %s; p = %s), manteniendo constantes las demás variables.\n",
+                t, txt[t], f(exp(c0*b)), f(exp(c0*li)), f(exp(c0*ls)), signif(p, 2)))
+  } else {
+    lab = if (t %in% names(etiq)) etiq[t] else t
+    cat(sprintf("- **%s**: %s multiplica el odds de muerte por %s (IC 95 %%: %s a %s; p = %s), ajustando por las demás variables.\n",
+                t, lab, f(exp(b)), f(exp(li)), f(exp(ls)), signif(p, 2)))
+  }
+}
+```
+
+En términos generales, el modelo muestra que el riesgo de muerte intrahospitalaria aumenta con la gravedad del estado preoperatorio (choque cardiogénico, cirugía no electiva, peor función renal), con la edad y con la complejidad del procedimiento, y que las mujeres tienen mayor riesgo ajustado, resultados consistentes con los factores incluidos en EuroSCORE II y en el MederiScore desarrollado con estos datos. Las asociaciones son condicionales (ajustadas por las demás variables del modelo) y no implican causalidad. El intercepto representa el log-odds de un hombre de edad y creatinina iguales a cero, sometido a revascularización electiva sin choque, y no tiene interpretación clínica directa.
+
+> **Nota para el estudiante:** revise que la redacción del párrafo anterior coincida con sus resultados (variables que quedaron en el modelo y signos de los coeficientes) y ajústela si es necesario.
+
+## Evaluación del modelo
+
+```{r evaluacion}
+p.media = rowMeans(sapply(modelo_final$analyses, fitted))
+y = as.numeric(datos$muerte == "Sí")
+
+auc = function(y, p){
+  n1 = sum(y == 1) ; n0 = sum(y == 0)
+  (sum(rank(p)[y == 1]) - n1*(n1 + 1)/2)/(n1*n0)
+}
+auc.imp = sapply(modelo_final$analyses, function(x) auc(y, fitted(x)))
+summary(auc.imp)
+auc(y, p.media)
+mean((p.media - y)^2)   # Brier
+
+decil = cut(p.media, quantile(p.media, 0:10/10), include.lowest = TRUE)
+calib = data.frame(esperado  = tapply(p.media, decil, mean),
+                   observado = tapply(y, decil, mean),
+                   n         = as.vector(table(decil)))
+round(calib, 3)
+```
+
+```{r calibracion, fig.cap = "Calibración por deciles de la probabilidad predicha.", fig.width = 5, fig.height = 5, out.width = "55%"}
+plot(calib$esperado, calib$observado, pch = 19,
+     xlim = c(0, max(calib[, 1:2])), ylim = c(0, max(calib[, 1:2])),
+     xlab = "Probabilidad predicha (media por decil)",
+     ylab = "Mortalidad observada", main = "Calibración por deciles")
+abline(0, 1, lty = 2)
+```
+
+La capacidad de discriminación, medida por el estadístico C (AUC), varía poco entre bases imputadas (de `r round(min(auc.imp), 3)` a `r round(max(auc.imp), 3)`), con un valor de `r round(auc(y, p.media), 3)` para la probabilidad promedio. Un AUC entre 0,7 y 0,8 se considera aceptable y por encima de 0,8 bueno. El puntaje de Brier es `r round(mean((p.media - y)^2), 4)` (frente a `r round(mean(y)*(1-mean(y)), 4)` de un modelo sin covariables). La calibración se evalúa con la cercanía de los puntos a la diagonal. Esta evaluación es **aparente** (en los mismos datos con que se ajustó el modelo), por lo que es optimista; una validación interna por bootstrap la corregiría.
+
+# ¿Cómo afecta el tratamiento de los faltantes?
+
+```{r comparacion}
+model.cc.final = glm(reformulate(variables, response = "muerte"),
+                     family = binomial(link = "logit"), data = datos.cc)
+nobs(model.cc.final)
+
+OR = exp(combinado_final$pooled$estimate)[-1]
+names(OR) = as.character(combinado_final$pooled$term[-1])
+
+comp = data.frame(OR_imputacion      = round(OR, 3),
+                  OR_casos_completos = round(exp(coef(model.cc.final))[-1], 3),
+                  EE_imputacion      = round(coefs$std.error[-1], 3),
+                  EE_casos_completos = round(summary(model.cc.final)$coefficients[-1, 2], 3))
+knitr::kable(comp, caption = "Modelo final: imputación múltiple frente a casos completos.")
+
+# Variables elegidas con casos completos (step) vs imputación múltiple (D1)
+attr(terms(m.selec.cc), "term.labels")
+variables
+```
+
+```{r comp-texto, echo = FALSE}
+razon = median(comp$EE_casos_completos / comp$EE_imputacion)
+```
+
+La imputación múltiple conserva los `r nrow(datos)` pacientes y las `r sum(y)` muertes, frente a `r nobs(model.cc.final)` pacientes en el análisis de casos completos del modelo final. En consecuencia, los errores estándar con imputación son menores (la mediana de la razón EE casos completos / EE imputación es `r round(razon, 2)`) y los intervalos de confianza más estrechos, aun después de sumar la varianza entre imputaciones. Las diferencias en los OR muestran el posible sesgo del análisis de casos completos cuando la ausencia es MAR y depende de la respuesta y del tipo de cirugía. La selección de variables también puede cambiar: compare las variables elegidas por `step()` con casos completos y las elegidas con $D_1$ sobre las bases imputadas.
+
+# Conclusiones
+
+1. Los faltantes se concentran en la PAPS (`r pf["paps"]` %) y en menor medida en creatinina y FEVI; el `r round(100*mean(!complete.cases(datos)), 1)` % de los pacientes tiene algún faltante. La ausencia de PAPS depende del tipo de cirugía y de la mortalidad, por lo que se descarta MCAR y se trabaja bajo MAR.
+2. Se imputó con MICE usando PMM, $m = 70$ y 20 iteraciones, con la respuesta y tres variables auxiliares como predictoras; los diagnósticos muestran convergencia e imputaciones plausibles.
+3. La selección hacia atrás con el contraste $D_1$ produjo un único modelo para todas las bases, con las variables `r paste(variables, collapse = ", ")`, combinado con las reglas de Rubin.
+4. La imputación múltiple aprovecha toda la muestra, reduce la incertidumbre frente a casos completos y cuantifica la información perdida mediante $\lambda$, $r$ y $\gamma$.
+
+# Referencias
+
+- Li, K. H., Raghunathan, T. E. y Rubin, D. B. (1991). Large-sample significance levels from multiply imputed data using moment-based statistics and an F reference distribution. *JASA*, 86, 1065–1073.
+- Rubin, D. B. (1987). *Multiple Imputation for Nonresponse in Surveys*. Wiley.
+- van Buuren, S. (2018). *Flexible Imputation of Missing Data* (2.ª ed.). CRC Press.
+- White, I. R., Royston, P. y Wood, A. M. (2011). Multiple imputation using chained equations: issues and guidance for practice. *Statistics in Medicine*, 30, 377–399.
+- Wood, A. M., White, I. R. y Royston, P. (2008). How should variable selection be performed with multiply imputed data? *Statistics in Medicine*, 27, 3227–3246.
+- Rodríguez Lima, D. R. et al. (2026). External validation of EuroSCORE II, additive EuroSCORE, and the STS predicted risk of mortality at 2,600 meters above sea level. *Frontiers in Cardiovascular Medicine*. <https://doi.org/10.3389/fcvm.2026.1840998>
